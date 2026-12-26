@@ -1,0 +1,181 @@
+name: Build Habit Tracker
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: 17}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - uses: actions/cache@v4
+        with: {path: ~/.android/debug.keystore, key: habit-keystore-v1}
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/{assets,java/com/habit/tracker}
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.habit.tracker'
+            compileSdk 34
+            defaultConfig { applicationId 'com.habit.tracker'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+            <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
+            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+            <uses-permission android:name="android.permission.VIBRATE"/>
+            <application android:label="Habit Tracker" android:icon="@android:drawable/ic_popup_reminder" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|uiMode">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <receiver android:name=".Ring" android:exported="false"/>
+              <receiver android:name=".Boot" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/><action android:name="android.intent.action.MY_PACKAGE_REPLACED"/></intent-filter>
+              </receiver>
+            </application>
+          </manifest>
+          EOF
+          J=app/src/main/java/com/habit/tracker
+          cat > $J/MainActivity.java <<'EOF'
+          package com.habit.tracker;
+          import android.app.Activity; import android.os.*; import android.webkit.*;
+          public class MainActivity extends Activity {
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              WebView w = new WebView(this);
+              w.getSettings().setJavaScriptEnabled(true);
+              w.getSettings().setDomStorageEnabled(true);
+              w.getSettings().setMediaPlaybackRequiresUserGesture(false);
+              w.setWebChromeClient(new WebChromeClient());
+              w.addJavascriptInterface(new Object() {
+                @JavascriptInterface public void sync(String json) { Ring.save(MainActivity.this, json); }
+              }, "Native");
+              w.loadUrl("file:///android_asset/index.html");
+              setContentView(w);
+              if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+            }
+          }
+          EOF
+          cat > $J/Ring.java <<'EOF'
+          package com.habit.tracker;
+          import android.app.*; import android.content.*; import android.media.*; import org.json.*; import java.util.*;
+          public class Ring extends BroadcastReceiver {
+            static PendingIntent pi(Context c, int id, String name) {
+              Intent i = new Intent(c, Ring.class).putExtra("id", id).putExtra("name", name);
+              return PendingIntent.getBroadcast(c, id, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            }
+            static void save(Context c, String json) {
+              SharedPreferences p = c.getSharedPreferences("a", 0);
+              AlarmManager am = c.getSystemService(AlarmManager.class);
+              try {
+                JSONArray old = new JSONArray(p.getString("j", "[]"));
+                for (int i = 0; i < old.length(); i++) am.cancel(pi(c, old.getJSONObject(i).getInt("id"), ""));
+              } catch (Exception e) {}
+              p.edit().putString("j", json).apply();
+              schedule(c);
+            }
+            static void schedule(Context c) {
+              AlarmManager am = c.getSystemService(AlarmManager.class);
+              try {
+                JSONArray a = new JSONArray(c.getSharedPreferences("a", 0).getString("j", "[]"));
+                for (int i = 0; i < a.length(); i++) {
+                  JSONObject o = a.getJSONObject(i);
+                  String[] t = o.getString("time").split(":");
+                  if (t.length < 2) continue;
+                  Calendar k = Calendar.getInstance();
+                  String d = o.optString("d");
+                  if (d.length() > 0) { String[] x = d.split("-"); k.set(Integer.parseInt(x[0]), Integer.parseInt(x[1]) - 1, Integer.parseInt(x[2])); }
+                  k.set(Calendar.HOUR_OF_DAY, Integer.parseInt(t[0])); k.set(Calendar.MINUTE, Integer.parseInt(t[1])); k.set(Calendar.SECOND, 0);
+                  if (k.getTimeInMillis() <= System.currentTimeMillis()) { if (d.length() > 0) continue; k.add(Calendar.DATE, 1); }
+                  PendingIntent p = pi(c, o.getInt("id"), o.getString("name"));
+                  try { am.setAlarmClock(new AlarmManager.AlarmClockInfo(k.getTimeInMillis(), p), p); }
+                  catch (SecurityException e) { am.set(AlarmManager.RTC_WAKEUP, k.getTimeInMillis(), p); }
+                }
+              } catch (Exception e) {}
+            }
+            @Override public void onReceive(Context c, Intent i) {
+              NotificationManager m = c.getSystemService(NotificationManager.class);
+              NotificationChannel ch = new NotificationChannel("alarm", "Habit alarms", NotificationManager.IMPORTANCE_HIGH);
+              ch.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM), new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build());
+              ch.enableVibration(true);
+              m.createNotificationChannel(ch);
+              PendingIntent open = PendingIntent.getActivity(c, 0, new Intent(c, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+              Notification n = new Notification.Builder(c, "alarm").setSmallIcon(android.R.drawable.ic_popup_reminder)
+                .setContentTitle(i.getStringExtra("name")).setContentText("It's time. Tap to open and tick it off.")
+                .setContentIntent(open).setAutoCancel(true).setCategory(Notification.CATEGORY_ALARM).setTimeoutAfter(60000).build();
+              n.flags |= Notification.FLAG_INSISTENT;
+              m.notify(i.getIntExtra("id", 0), n);
+              schedule(c);
+            }
+          }
+          EOF
+          cat > $J/Boot.java <<'EOF'
+          package com.habit.tracker;
+          import android.content.*;
+          public class Boot extends BroadcastReceiver { @Override public void onReceive(Context c, Intent i) { Ring.schedule(c); } }
+          EOF
+          cat > app/src/main/assets/index.html <<'EOF'
+          <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>
+          *{box-sizing:border-box;margin:0}body{font-family:sans-serif;background:#eef5f1;color:#123c3a;padding:0 16px 90px}
+          header{background:#123c3a;color:#fff;margin:0 -16px 16px;padding:24px;border-radius:0 0 40px 40px;display:flex;align-items:center;justify-content:space-between}
+          h1{font-size:26px}header p{color:#ffcf70;margin-top:6px}
+          #ring{width:104px;height:104px;border-radius:50%;display:grid;place-items:center;transition:.4s;flex:none}
+          #ring b{background:#123c3a;width:82px;height:82px;border-radius:50%;display:grid;place-items:center;font-size:22px}
+          .row{background:#fff;border-radius:18px;padding:14px;margin:8px 0;display:flex;gap:12px;align-items:center;transition:.25s}
+          .row:active{transform:scale(.97)}.row div{flex:1}small{display:block;color:#5d7d77;margin-top:3px}
+          button,input,select,textarea{font:inherit;border:1px solid #cfe0d9;border-radius:12px;padding:10px;background:#fff;color:inherit}
+          button{background:#123c3a;color:#fff}.ck{width:44px;height:44px;border-radius:50%;background:#fff;border:3px solid #2fbf8f;flex:none;padding:0;font-size:20px}
+          .done{background:#d9f5e9}.done .ck{background:#2fbf8f;animation:pop .4s}@keyframes pop{50%{transform:scale(1.4) rotate(15deg)}}
+          .x{background:none;color:#e85d75;border:0}form{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0}form input[type=text]{width:100%}
+          progress{width:100%;height:12px;accent-color:#ffb22c}
+          nav{position:fixed;bottom:0;left:0;right:0;background:#fff;display:flex;padding:8px;gap:6px}nav button{flex:1;background:none;color:#123c3a;border:0}nav .on{background:#ffb22c}
+          #time{font-size:64px;text-align:center;margin:20px}textarea{width:100%;height:120px;margin:8px 0}
+          i.c{position:fixed;top:-10px;width:8px;height:14px;animation:fall 1.6s ease-in forwards}@keyframes fall{to{transform:translateY(100vh) rotate(720deg)}}
+          @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+          </style>
+          <header><div><h1 id="hi">Habit Tracker</h1><p id="st"></p></div><div id="ring"><b id="pc"></b></div></header>
+          <main id="m"></main><nav id="nv"></nav>
+          <script>
+          const $=id=>document.getElementById(id),day=(n=0)=>{const d=new Date(Date.now()-n*864e5);return new Date(d-d.getTimezoneOffset()*6e4).toISOString().slice(0,10)};
+          const H=[['Wake up, drink water','07:00'],['No phone for 30 minutes','07:05'],['Write top 3 tasks','07:30'],['Speak English 10 minutes','07:45'],['20 minute workout','19:00'],['Learn this month’s skill (45 min)','19:30'],['Create: script, shoot or edit (45 min)','20:20'],['Read 10 pages','21:10'],['Write down today’s spending','21:20'],['Stop scrolling','21:30'],['One win, one improvement','21:45'],['Sleep','22:00']];
+          const G=[['Laptop fund ₹',80000,5000],['Paid editing projects',10,1],['Repeat clients',3,1],['Portfolio edits',12,1],['YouTube videos',48,1],['YouTube subscribers',1000,50],['Instagram followers',1000,50],['5 minute English talk',1,1],['Push-ups in one set',40,1],['Books finished',6,1],['Emergency fund ₹',25000,1000],['Python projects',3,1]];
+          const S=['Time management','Video editing','Scriptwriting and storytelling','Speaking on camera','English communication','Thumbnails and design','Sales and client pitching','Money management','Personal branding','AI tools','Python basics','People skills and negotiation'];
+          let D={items:H.map((h,i)=>({id:i+1,name:h[0],time:h[1],t:0})),log:{},g:Array(12).fill(0)},tab='Today',end=0,ac;
+          try{D=JSON.parse(localStorage.ht)||D}catch(e){}
+          const esc=s=>s.replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
+          function save(){localStorage.ht=JSON.stringify(D);window.Native&&Native.sync(JSON.stringify(D.items.filter(x=>x.time&&!(x.t&&x.ok))))}
+          function beep(...f){ac=ac||new AudioContext();f.forEach((v,i)=>{const o=ac.createOscillator(),g=ac.createGain(),t=ac.currentTime+i*.09;o.frequency.value=v;g.gain.setValueAtTime(.2,t);g.gain.exponentialRampToValueAtTime(.001,t+.2);o.connect(g).connect(ac.destination);o.start(t);o.stop(t+.2)})}
+          function party(){beep(523,659,784,1047);for(let i=0;i<60;i++){const c=document.createElement('i');c.className='c';c.style.cssText=`left:${Math.random()*100}%;background:${['#ffb22c','#2fbf8f','#e85d75'][i%3]};animation-delay:${Math.random()*.5}s`;document.body.append(c);setTimeout(()=>c.remove(),2400)}}
+          const isDone=x=>x.t?x.ok:(D.log[day()]||[]).includes(x.id);
+          function tick(id){const x=D.items.find(i=>i.id==id);if(x.t)x.ok=!x.ok;else{const l=D.log[day()]||[];D.log[day()]=l.includes(id)?l.filter(i=>i!=id):[...l,id]}save();draw();if(isDone(x))D.items.every(isDone)?party():beep(660,990);else beep(300)}
+          function del(id){if(confirm('Delete this?')){D.items=D.items.filter(i=>i.id!=id);save();draw()}}
+          function setTime(id,v){D.items.find(i=>i.id==id).time=v;save();draw()}
+          function add(e){e.preventDefault();const f=e.target,t=+f.k.value;D.items.push({id:Date.now()%1e9,name:f.n.value.trim()||'Untitled',time:f.tm.value,t,d:t?f.dt.value||day():''});save();draw();beep(523,784)}
+          function goal(i,s){const was=D.g[i];D.g[i]=Math.max(0,Math.min(G[i][1],was+s*G[i][2]));save();draw();D.g[i]==G[i][1]&&was<G[i][1]?party():beep(s>0?800:300)}
+          function streak(){let n=0,i=(D.log[day()]||[]).length?0:1;while((D.log[day(i++)]||[]).length)n++;return n}
+          function focus(){end=end?0:Date.now()+27e5;beep(440,660);draw()}
+          function restore(){try{const n=JSON.parse($('bk').value);if(!n.items||!n.log||!n.g)throw 0;D=n;save();draw();alert('Restored')}catch(e){alert('That backup text is not valid')}}
+          const V={
+          Today:()=>`<form onsubmit="add(event)"><input type="text" name="n" placeholder="New habit or task" required><select name="k"><option value="0">Daily habit</option><option value="1">One-time task</option></select><input type="time" name="tm"><input type="date" name="dt" title="Task date"><button>Add</button></form>`+([...D.items].sort((a,b)=>(a.time||'99').localeCompare(b.time||'99')).map(x=>`<div class="row ${isDone(x)?'done':''}"><button class="ck" aria-label="Done" onclick="tick(${x.id})">${isDone(x)?'✓':''}</button><div>${esc(x.name)}<small>${x.t?'Task '+x.d:'Daily'} ⏰ <input type="time" value="${x.time}" onchange="setTime(${x.id},this.value)"></small></div><button class="x" aria-label="Delete" onclick="del(${x.id})">✕</button></div>`).join('')||'<p>Nothing here yet. Add your first habit above.</p>'),
+          Goals:()=>G.map((g,i)=>`<div class="row"><div>${g[0]}<small>${D.g[i]} of ${g[1]}</small><progress max="${g[1]}" value="${D.g[i]}"></progress></div><button onclick="goal(${i},-1)">−</button><button onclick="goal(${i},1)">+</button></div>`).join(''),
+          Skills:()=>`<div id="time">45:00</div><p style="text-align:center"><button onclick="focus()">${end?'Stop timer':'Start focus timer'}</button></p>`+S.map((s,i)=>`<div class="row ${i==new Date().getMonth()?'done':''}"><div>${s}<small>${new Date(2027,i).toLocaleString('en',{month:'long'})}</small></div></div>`).join(''),
+          Backup:()=>`<p>Copy this text and keep it safe.</p><textarea readonly onclick="this.select()">${esc(JSON.stringify(D))}</textarea><p>To restore, paste your backup here.</p><textarea id="bk"></textarea><button onclick="restore()">Restore backup</button>`};
+          function draw(){const n=D.items.length,p=n?Math.round(D.items.filter(isDone).length/n*100):0;$('pc').textContent=p+'%';$('ring').style.background=`conic-gradient(#ffb22c ${p*3.6}deg,#ffffff22 0)`;$('st').textContent='🔥 '+streak()+' day streak';$('m').innerHTML=V[tab]();$('nv').innerHTML=Object.keys(V).map(k=>`<button class="${k==tab?'on':''}" onclick="tab='${k}';beep(500);draw()">${k}</button>`).join('')}
+          setInterval(()=>{if(!end)return;const s=Math.max(0,Math.round((end-Date.now())/1000)),t=$('time');if(t)t.textContent=Math.floor(s/60)+':'+String(s%60).padStart(2,'0');if(!s){end=0;party();draw()}},500);
+          let today=day();document.onvisibilitychange=()=>{if(day()!=today){today=day();draw()}};
+          draw();save();
+          </script>
+          EOF
+      - run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: {name: HabitTracker-APK, path: app/build/outputs/apk/debug/app-debug.apk}
